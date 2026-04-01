@@ -18,7 +18,6 @@ let downloadedMap = new Map();
 let api = null;
 let currentPage = 1;
 let activeDownloadId = null;
-let progressTimer = null;
 let progressValue = 0;
 
 const apiWaitMs = 100;
@@ -83,6 +82,9 @@ function buildHttpApi() {
     async download(id) {
       return postJson(`${httpApiBase}/download`, { workshop_id: id });
     },
+    async download_status(job_id) {
+      return getJson(`${httpApiBase}/download-status/${encodeURIComponent(job_id)}`);
+    },
     async delete(id) {
       return deleteReq(`${httpApiBase}/download/${encodeURIComponent(id)}`);
     },
@@ -139,7 +141,6 @@ function renderDownloadedActions(container, item) {
   deleteBtn.textContent = "Remove";
   deleteBtn.addEventListener("click", async () => {
     await deleteFolder(item.id);
-    await loadDownloads();
     await loadWorkshop();
   });
   actions.appendChild(openBtn);
@@ -169,18 +170,20 @@ function createCard(item) {
     downloadBtn.addEventListener("click", async () => {
       if (activeDownloadId && activeDownloadId !== item.id) return;
       downloadBtn.dataset.downloading = "true";
-      startFakeProgress(item.id);
+      startDownloadProgress(item.id);
       try {
         const res = await callApi("download", item.id);
-        if (!res.success) {
-          throw new Error(res.message || "Download failed");
+        if (!res.started && !res.success) {
+          throw new Error(res.message || "Failed to start download");
         }
-        finishFakeProgress(res.path ? `Saved to ${res.path}` : res.message || "Downloaded");
+        const jobId = res.job_id || item.id;
+        const finalStatus = await pollDownloadStatus(jobId);
+        finishDownloadProgress(finalStatus.path ? `Saved to ${finalStatus.path}` : "Downloaded");
         await loadDownloads();
         await loadWorkshop();
         tabs.find((t) => t.dataset.tab === "downloads").click();
       } catch (err) {
-        finishFakeProgress(`Failed: ${err.message}`);
+        finishDownloadProgress(`Failed: ${err.message}`);
         alert(`Download failed: ${err.message}`);
         console.error("download failed", err);
       } finally {
@@ -222,7 +225,8 @@ function updateDownloadButtons() {
     const isActive = activeDownloadId && activeDownloadId !== id;
     btn.disabled = !!isActive || btn.dataset.downloading === "true";
     if (btn.dataset.downloading === "true") {
-      btn.textContent = `Downloading ${progressValue}%`;
+      const pct = Math.floor(progressValue);
+      btn.textContent = pct > 0 ? `Downloading ${pct}%` : "Downloading...";
     } else if (isActive) {
       btn.textContent = "Wait...";
     } else {
@@ -231,30 +235,59 @@ function updateDownloadButtons() {
   });
 }
 
-function startFakeProgress(id) {
+function startDownloadProgress(id) {
   activeDownloadId = id;
   progressValue = 0;
-  downloadStatus.textContent = "Downloading 0%";
+  downloadStatus.textContent = "Starting...";
   updateDownloadButtons();
-  if (progressTimer) {
-    clearInterval(progressTimer);
-  }
-  progressTimer = setInterval(() => {
-    progressValue = Math.min(progressValue + Math.floor(Math.random() * 10) + 5, 97);
-    downloadStatus.textContent = `Downloading ${progressValue}%`;
-    updateDownloadButtons();
-  }, 500);
 }
 
-function finishFakeProgress(message) {
+function finishDownloadProgress(message) {
   progressValue = 100;
   downloadStatus.textContent = message || "Downloaded";
-  if (progressTimer) {
-    clearInterval(progressTimer);
-    progressTimer = null;
-  }
   activeDownloadId = null;
   updateDownloadButtons();
+}
+
+async function pollDownloadStatus(jobId) {
+  const POLL_INTERVAL = 1500;
+  let dotCount = 0;
+
+  while (true) {
+    await new Promise((r) => setTimeout(r, POLL_INTERVAL));
+
+    let status;
+    try {
+      status = await callApi("download_status", jobId);
+    } catch (err) {
+      throw new Error(`Status check failed: ${err.message}`);
+    }
+
+    if (status.status === "done") {
+      return status;
+    }
+
+    if (status.status === "error") {
+      throw new Error(status.message || "Download failed");
+    }
+
+    // Still in progress — show real progress if we have it
+    const pct = typeof status.progress === "number" ? status.progress : 0;
+    dotCount = (dotCount + 1) % 4;
+    const dots = ".".repeat(dotCount);
+
+    if (pct > 0) {
+      progressValue = pct;
+      const msg = status.message || `Downloading ${Math.floor(pct)}%`;
+      downloadStatus.textContent = `${msg}${dots}`;
+    } else {
+      progressValue = 0;
+      const msg = status.message || "Downloading";
+      downloadStatus.textContent = `${msg}${dots}`;
+    }
+
+    updateDownloadButtons();
+  }
 }
 
 async function loadWorkshop() {
@@ -262,15 +295,16 @@ async function loadWorkshop() {
   try {
     const term = (searchInput.value || "").trim();
     if (term && /^\d{6,}$/.test(term)) {
-      return loadById(term);
+      await loadById(term);
+      return;
     }
     const data = await callApi("search_workshop", term, currentPage, sortSelect.value, timeSelect.value);
-  if (!data.items || data.items.length === 0) {
-    setStatus("Nothing found");
-    grid.innerHTML = "";
-    return;
-  }
-  renderItems(data.items);
+    if (!data.items || data.items.length === 0) {
+      setStatus("Nothing found");
+      grid.innerHTML = "";
+      return;
+    }
+    renderItems(data.items);
     updatePageLabel();
   } catch (err) {
     setStatus("Failed to load");
@@ -410,7 +444,7 @@ refreshDownloadsBtn.addEventListener("click", loadDownloads);
 searchInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     const term = (searchInput.value || "").trim();
-    if (/^\\d{6,}$/.test(term)) {
+    if (/^\d{6,}$/.test(term)) {
       loadById(term);
     } else {
       currentPage = 1;

@@ -1,0 +1,22 @@
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
+# Release zip (attach to GitHub Releases, not committed to repo)
+*.zip
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+desktop.ini

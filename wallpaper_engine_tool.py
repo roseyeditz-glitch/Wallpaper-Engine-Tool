@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import re
 import sys
+import time
 import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -35,11 +36,24 @@ ENCRYPTED_ACCOUNTS = [
     {"username": "787109690", "password": "PxQPOQg4PTQbSlRb"},
 ]
 
+# Async download job tracking
+_download_jobs: Dict[str, Dict] = {}
+_download_lock = threading.Lock()
+
 
 def log(msg: str):
     print(f"[debug] {msg}", flush=True)
+
+
 def bundled_path(relative: str) -> Path:
     if getattr(sys, "_MEIPASS", None):
+        # When running as a frozen exe, check the exe's own directory first.
+        # This lets DepotDownloaderMod live next to the .exe rather than being
+        # embedded, keeping the executable small. Bundled assets (templates,
+        # static, resources) fall through to _MEIPASS where PyInstaller unpacks them.
+        exe_side = Path(sys.executable).parent / relative
+        if exe_side.exists():
+            return exe_side
         return Path(sys._MEIPASS) / relative
     return APP_DIR / relative
 
@@ -52,6 +66,20 @@ def xor_decrypt(encoded: str) -> str:
     data = base64.b64decode(encoded)
     out = bytes([b ^ SECRET_KEY[i % len(SECRET_KEY)] for i, b in enumerate(data)])
     return out.decode("utf-8")
+
+
+def _parse_progress(line: str) -> Optional[float]:
+    """Extract a download percentage from a DepotDownloaderMod output line."""
+    match = re.search(r'[Pp]rogress[:\s]+(\d+\.?\d*)\s*%', line)
+    if match:
+        return float(match.group(1))
+    # Fallback: any bare percentage in the line
+    match = re.search(r'\b(\d+\.?\d*)\s*%', line)
+    if match:
+        val = float(match.group(1))
+        if 0.0 <= val <= 100.0:
+            return val
+    return None
 
 
 def get_game_config(appid: str = APPID) -> Dict[str, object]:
@@ -245,14 +273,26 @@ def fetch_top_wallpapers(
     return items
 
 
-def run_depot_download(workshop_id: str, appid: str = APPID) -> Tuple[bool, str, Optional[Path]]:
+def _update_job(job_id: str, **kwargs) -> None:
+    with _download_lock:
+        if job_id in _download_jobs:
+            _download_jobs[job_id].update(kwargs)
+
+
+def _run_download_job(workshop_id: str, appid: str = APPID) -> None:
+    """Background worker: runs DepotDownloaderMod and streams progress into _download_jobs."""
+
+    def update(**kwargs):
+        _update_job(workshop_id, **kwargs)
+
     if not DEPOT_EXE.exists():
-        log("DepotDownloaderMod.exe missing")
-        return False, "DepotDownloaderMod.exe not found", None
+        update(status="error", message="DepotDownloaderMod.exe not found")
+        return
 
     base_dir = wallpaper_base_dir(appid)
     if not base_dir:
-        return False, "Wallpaper Engine folder not found", None
+        update(status="error", message="Wallpaper Engine folder not found")
+        return
 
     target_dir = base_dir / workshop_id
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -260,7 +300,8 @@ def run_depot_download(workshop_id: str, appid: str = APPID) -> Tuple[bool, str,
     cfg = get_game_config(appid)
     account_entries = cfg.get("accounts", [])
     if not account_entries:
-        return False, "No accounts configured", None
+        update(status="error", message="No accounts configured")
+        return
 
     last_error = "All accounts failed"
     for acct in account_entries:
@@ -268,50 +309,96 @@ def run_depot_download(workshop_id: str, appid: str = APPID) -> Tuple[bool, str,
         password = acct.get("password")
         if not username or not password:
             continue
+
+        update(status="downloading", progress=0, message="Connecting to Steam...")
         log(f"Trying Depot download for {workshop_id} using {username}")
         args = [
             str(DEPOT_EXE),
-            "-app",
-            appid,
-            "-pubfile",
-            workshop_id,
-            "-username",
-            username,
-            "-password",
-            password,
+            "-app", appid,
+            "-pubfile", workshop_id,
+            "-username", username,
+            "-password", password,
             "-verify-all",
-            "-dir",
-            str(target_dir),
+            "-dir", str(target_dir),
         ]
+
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 args,
                 cwd=DEPOT_EXE.parent,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,  # merge stderr so we don't deadlock
                 text=True,
-                check=False,
-                timeout=300,
                 creationflags=_NO_WINDOW,
             )
-            log(proc.stdout)
-            if proc.stderr:
-                print(proc.stderr, file=sys.stderr)
+
+            all_output: List[str] = []
+            deadline = time.time() + 600  # 10-minute hard timeout
+            timed_out = False
+
+            for raw_line in proc.stdout:  # type: ignore[union-attr]
+                if time.time() > deadline:
+                    proc.kill()
+                    timed_out = True
+                    break
+                line = raw_line.rstrip()
+                if not line:
+                    continue
+                all_output.append(line)
+                log(line)
+                pct = _parse_progress(line)
+                if pct is not None:
+                    update(progress=min(pct, 99))
+                else:
+                    lower = line.lower()
+                    if any(k in lower for k in ("download", "depot", "verif", "connect", "login")):
+                        update(message=line[:120])
+
+            if timed_out:
+                last_error = "Download timed out after 10 minutes"
+                continue
+
+            proc.wait(timeout=10)
+
             if proc.returncode == 0:
                 try:
                     meta = fetch_item_metadata(workshop_id)
-                    (target_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                    (target_dir / "meta.json").write_text(
+                        json.dumps(meta, indent=2), encoding="utf-8"
+                    )
                 except Exception:
                     pass
-                return True, "Download complete", target_dir
-            last_error = proc.stderr.strip() or proc.stdout.strip() or "Download failed"
+                update(status="done", progress=100, message="Download complete", path=str(target_dir))
+                return
+
+            last_error = "\n".join(all_output[-5:]) or "Download failed"
+
         except FileNotFoundError:
-            return False, "DepotDownloaderMod.exe not found", None
-        except subprocess.TimeoutExpired:
-            last_error = "Download timed out, trying next account"
+            update(status="error", message="DepotDownloaderMod.exe not found")
+            return
         except Exception as exc:  # noqa: BLE001
             last_error = str(exc)
             continue
-    return False, last_error, None
+
+    update(status="error", message=last_error)
+
+
+def start_download_job(workshop_id: str, appid: str = APPID) -> str:
+    """Kick off a background download and return the job_id immediately."""
+    with _download_lock:
+        _download_jobs[workshop_id] = {
+            "status": "starting",
+            "progress": 0,
+            "message": "Starting...",
+            "path": None,
+        }
+    thread = threading.Thread(
+        target=_run_download_job,
+        args=(workshop_id, appid),
+        daemon=True,
+    )
+    thread.start()
+    return workshop_id
 
 
 def list_local_downloads() -> List[Dict[str, str]]:
@@ -359,8 +446,9 @@ def delete_download(workshop_id: str) -> bool:
     base_dir = wallpaper_base_dir()
     if not base_dir:
         return False
+    base_dir_resolved = base_dir.resolve()
     candidate = (base_dir / workshop_id).resolve()
-    if base_dir not in candidate.parents and candidate != base_dir:
+    if base_dir_resolved not in candidate.parents:
         return False
     if candidate.exists():
         shutil.rmtree(candidate, ignore_errors=True)
@@ -394,8 +482,16 @@ class Api:
 
     def download(self, workshop_id: str):
         log(f"API download {workshop_id}")
-        success, message, path = run_depot_download(workshop_id)
-        return {"success": success, "message": message, "path": str(path) if path else None}
+        job_id = start_download_job(workshop_id)
+        return {"success": True, "started": True, "job_id": job_id}
+
+    def download_status(self, job_id: str):
+        log(f"API download_status {job_id}")
+        with _download_lock:
+            job = _download_jobs.get(job_id)
+        if not job:
+            return {"status": "unknown", "progress": 0, "message": "Job not found", "path": None}
+        return dict(job)
 
     def delete(self, workshop_id: str):
         log(f"API delete {workshop_id}")
@@ -407,14 +503,14 @@ class Api:
         base_dir = wallpaper_base_dir()
         if not base_dir:
             return {"success": False, "message": "Wallpaper Engine folder not found"}
+        base_dir_resolved = base_dir.resolve()
         candidate = (base_dir / workshop_id).resolve()
-        if base_dir not in candidate.parents and candidate != base_dir:
+        if base_dir_resolved not in candidate.parents:
             return {"success": False, "message": "Invalid path"}
         if not candidate.exists():
             return {"success": False, "message": "Folder not found"}
         try:
             import os
-
             os.startfile(candidate)  # type: ignore[attr-defined]
             return {"success": True}
         except Exception as exc:  # noqa: BLE001
@@ -488,6 +584,10 @@ def create_flask_app(api_instance: Api, *, port: int = FLASK_PORT) -> Flask:
             return jsonify({"success": False, "message": "Missing workshop_id"}), 400
         return jsonify(api_instance.download(workshop_id))
 
+    @app.route("/api/download-status/<job_id>")
+    def api_download_status(job_id: str):
+        return jsonify(api_instance.download_status(job_id))
+
     @app.route("/api/download/<workshop_id>", methods=["DELETE"])
     def api_delete(workshop_id: str):
         return jsonify(api_instance.delete(workshop_id))
@@ -508,7 +608,7 @@ def start_flask_server(api_instance: Api, *, port: int = FLASK_PORT) -> threadin
 
     def _run():
         log(f"Starting Flask API server on http://127.0.0.1:{port}")
-        app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False)
+        app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False, threaded=True)
 
     thread = threading.Thread(target=_run, daemon=True)
     thread.start()
@@ -516,9 +616,6 @@ def start_flask_server(api_instance: Api, *, port: int = FLASK_PORT) -> threadin
 
 
 def get_screen_dimensions() -> Tuple[int, int]:
-    """
-    Grab the primary screen dimensions. If anything fails, fall back to a sane default.
-    """
     try:
         user32 = ctypes.windll.user32
         user32.SetProcessDPIAware()
