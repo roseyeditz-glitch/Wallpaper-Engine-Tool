@@ -127,8 +127,6 @@ This tool is for personal use only. Please respect Steam's Terms of Service and 
 
 <h2 align="center" id="changelog">📝 Changelog</h2>
 
-See [CHANGELOG.md](CHANGELOG.md) for the full release history.
-
 ### v2.0.0 — Latest
 - Fixed the 97% freeze — downloads now show real progress and complete cleanly
 - Downloads run in the background; UI stays fully responsive during transfers
